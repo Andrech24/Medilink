@@ -1,0 +1,252 @@
+// ============================================================
+// MediLink - Esquema de base de datos (PostgreSQL + Prisma)
+// Modela los conceptos de sistemas distribuidos del proyecto:
+// nodos, relojes de Lamport, eventos, mensajes y recursos
+// compartidos con exclusion mutua.
+// ============================================================
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Enumeraciones ----------
+
+enum NodeType {
+  OP911
+  AMB
+  PARA
+  HOSP
+  ESP
+}
+
+enum NodeStatus {
+  DISPONIBLE
+  EN_EMERGENCIA
+  LIBERADO
+  CAIDO
+}
+
+enum EmergencyStatus {
+  CREADA
+  ASIGNADA
+  EN_CURSO
+  EN_TRASLADO
+  EN_HOSPITAL
+  FINALIZADA
+  CANCELADA
+}
+
+enum ResourceType {
+  CAMA_UCI
+  CAMA_NORMAL
+  QUIROFANO
+  ESPECIALISTA_CARDIOLOGIA
+  ESPECIALISTA_TRAUMA
+  ESPECIALISTA_NEUROLOGIA
+}
+
+enum ResourceStatus {
+  DISPONIBLE
+  RESERVADO
+  OCUPADO
+  LIBERADO
+  FUERA_SERVICIO
+}
+
+enum RequestStatus {
+  PENDING
+  GRANTED
+  WAITING
+  REJECTED
+  RELEASED
+}
+
+enum MessageStatus {
+  PENDING
+  SENT
+  RECEIVED
+  PROCESSED
+  FAILED
+}
+
+// ---------- Nodos del sistema distribuido ----------
+// Formato de code: [TIPO]-[CIUDAD]-[INSTANCIA]  ej: AMB-UIO-042
+// El campo lamportTime es el reloj logico Li del nodo (tabla NodeClock
+// integrada en Node para mantener atomicidad de tick con un solo UPDATE).
+
+model Node {
+  id          String     @id @default(uuid())
+  code        String     @unique
+  type        NodeType
+  city        String
+  instance    String
+  status      NodeStatus @default(DISPONIBLE)
+  isLeader    Boolean    @default(false)
+  lamportTime Int        @default(0)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  events              DistributedEvent[]
+  originMessages      DistributedMessage[] @relation("origin")
+  destinationMessages DistributedMessage[] @relation("destination")
+}
+
+// ---------- Dominio medico ----------
+
+model Patient {
+  id             String   @id @default(uuid())
+  cedula         String   @unique
+  fullName       String
+  age            Int
+  bloodType      String
+  allergies      String   @default("Ninguna conocida")
+  medicalHistory String   @default("Sin antecedentes relevantes")
+  currentStatus  String   @default("ESTABLE")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  emergencies Emergency[]
+  vitals      VitalSigns[]
+}
+
+model Hospital {
+  id        String   @id @default(uuid())
+  code      String   @unique // ej: HNHU
+  name      String
+  nodeCode  String   @unique // nodo asociado, ej: HOSP-UIO-HNHU
+  city      String   @default("UIO")
+  createdAt DateTime @default(now())
+
+  resources   HospitalResource[]
+  emergencies Emergency[]
+}
+
+model Ambulance {
+  id        String   @id @default(uuid())
+  nodeCode  String   @unique // ej: AMB-UIO-042
+  plate     String
+  status    String   @default("DISPONIBLE")
+  lat       Float
+  lng       Float
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Emergency {
+  id              String          @id @default(uuid())
+  code            String          @unique // ej: EMG-001
+  patientId       String?
+  operatorNodeId  String // code del nodo OP911
+  ambulanceNodeId String? // code del nodo AMB asignado
+  hospitalId      String?
+  type            String
+  priority        String
+  status          EmergencyStatus @default(CREADA)
+  location        String
+  description     String          @default("")
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  patient  Patient?          @relation(fields: [patientId], references: [id])
+  hospital Hospital?         @relation(fields: [hospitalId], references: [id])
+  vitals   VitalSigns[]
+  requests ResourceRequest[]
+}
+
+model VitalSigns {
+  id               String   @id @default(uuid())
+  patientId        String
+  emergencyId      String
+  paramedicNodeId  String
+  heartRate        Int
+  bloodPressure    String
+  oxygenSaturation Int
+  temperature      Float
+  notes            String   @default("")
+  lamportTimestamp Int
+  createdAt        DateTime @default(now())
+
+  patient   Patient   @relation(fields: [patientId], references: [id])
+  emergency Emergency @relation(fields: [emergencyId], references: [id])
+}
+
+// ---------- Recursos compartidos (seccion critica) ----------
+// Formato de code: REC-[TIPO]-[HOSPITAL]-[ID]  ej: REC-CAMA_UCI-HNHU-012
+
+model HospitalResource {
+  id                 String         @id @default(uuid())
+  code               String         @unique
+  hospitalId         String
+  type               ResourceType
+  status             ResourceStatus @default(DISPONIBLE)
+  currentEmergencyId String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  hospital Hospital          @relation(fields: [hospitalId], references: [id])
+  requests ResourceRequest[]
+}
+
+// Solicitud de acceso a la seccion critica (Ricart-Agrawala simplificado).
+// lamportTimestamp es el timestamp del mensaje REQUEST: define el orden total.
+
+model ResourceRequest {
+  id               String        @id @default(uuid())
+  resourceId       String
+  emergencyId      String?
+  requesterNodeId  String // code del nodo solicitante
+  lamportTimestamp Int
+  status           RequestStatus @default(PENDING)
+  priorityReason   String        @default("")
+  createdAt        DateTime      @default(now())
+
+  resource  HospitalResource @relation(fields: [resourceId], references: [id])
+  emergency Emergency?       @relation(fields: [emergencyId], references: [id])
+}
+
+// ---------- Eventos y mensajes distribuidos ----------
+// Evento: [ID_NODO]-TS[LAMPORT]-[TIPO_EVENTO]
+// Mensaje: MSG-[ORIGEN]-[DESTINO]-[TIPO]-[UUID]
+
+model DistributedEvent {
+  id                String   @id @default(uuid())
+  code              String
+  nodeId            String // code del nodo origen
+  lamportTimestamp  Int
+  physicalTimestamp DateTime @default(now())
+  eventType         String
+  payload           Json     @default("{}")
+  createdAt         DateTime @default(now())
+
+  node Node @relation(fields: [nodeId], references: [code])
+}
+
+model DistributedMessage {
+  id                String        @id @default(uuid())
+  code              String
+  originNodeId      String
+  destinationNodeId String
+  type              String
+  uuid              String
+  lamportTimestamp  Int
+  status            MessageStatus @default(SENT)
+  payload           Json          @default("{}")
+  createdAt         DateTime      @default(now())
+
+  origin      Node @relation("origin", fields: [originNodeId], references: [code])
+  destination Node @relation("destination", fields: [destinationNodeId], references: [code])
+}
+
+model SystemLog {
+  id        String   @id @default(uuid())
+  level     String   @default("INFO")
+  context   String
+  message   String
+  createdAt DateTime @default(now())
+}
